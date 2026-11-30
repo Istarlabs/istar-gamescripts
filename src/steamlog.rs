@@ -6,12 +6,17 @@
 //! A log written with PROTON_LOG=1 is mostly Wine tracing - exception unwinding, DLL loads - and the
 //! few lines that matter are what the game itself printed (debugstr) and what Wine reports as an
 //! error. This keeps those, folds repeats into one line with a count, and says what ran.
+//!
+//! A game that dies with a lost Vulkan device was usually killed by the GPU driver, which says why
+//! only in the kernel log - so the driver's fault lines from the time the log covers are shown too.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::LazyLock;
+use std::time::{Duration, UNIX_EPOCH};
 
 use regex::{Regex, RegexBuilder};
 
@@ -28,6 +33,12 @@ static ROUTINE_ERRORS: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DEBUG_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^OutputDebugString[AW] L?""#).unwrap());
 static INNER_TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\d{4}/\d{6}\.\d+:").unwrap());
+
+/// Wine reports a failed Vulkan call as `vr <VkResult>`.
+static VK_RESULT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bvr (-\d+)").unwrap());
+static XID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Xid \([^)]*\): (\d+),").unwrap());
+/// Kernel lines in which a GPU driver reports a fault, hang or reset (journalctl's PCRE2, any case).
+const GPU_FAULT: &str = r"NVRM: Xid|amdgpu.*(timeout|fault|reset|hang)|i915.*(hang|reset)|xe .*(hang|reset)";
 
 const HEADER_KEYS: [&str; 4] = ["Proton:", "SteamGameId:", "Command:", "Kernel:"];
 
@@ -58,6 +69,79 @@ impl Counter {
 
         rows
     }
+}
+
+fn vk_result_name(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "-1" => "VK_ERROR_OUT_OF_HOST_MEMORY",
+        "-2" => "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+        "-3" => "VK_ERROR_INITIALIZATION_FAILED",
+        "-4" => "VK_ERROR_DEVICE_LOST: the GPU driver dropped the game, see the kernel log",
+        "-5" => "VK_ERROR_MEMORY_MAP_FAILED",
+        "-7" => "VK_ERROR_EXTENSION_NOT_PRESENT",
+        "-8" => "VK_ERROR_FEATURE_NOT_PRESENT",
+        "-9" => "VK_ERROR_INCOMPATIBLE_DRIVER",
+        "-1000001004" => "VK_ERROR_OUT_OF_DATE_KHR",
+        _ => return None,
+    })
+}
+
+/// NVIDIA's Xid numbers that games run into; the full list is in NVIDIA's "Xid Errors" document.
+fn xid_meaning(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "13" => "graphics engine exception",
+        "31" => "GPU memory page fault",
+        "32" => "invalid or corrupted command stream",
+        "43" => "GPU stopped processing",
+        "45" => "channel torn down after an earlier error",
+        "79" => "GPU has fallen off the bus",
+        "109" => "context switch timeout",
+        _ => return None,
+    })
+}
+
+/// A Wine error with the name of the Vulkan result code in it.
+fn name_vk_result(text: &str) -> String {
+    VK_RESULT
+        .replace(text, |found: &regex::Captures| match vk_result_name(&found[1]) {
+            Some(name) => format!("{} ({name})", &found[0]),
+            None => found[0].to_string(),
+        })
+        .into_owned()
+}
+
+/// A kernel line with what its NVIDIA Xid means.
+fn explain_xid(line: &str) -> String {
+    match XID.captures(line).and_then(|found| xid_meaning(&found[1])) {
+        Some(meaning) => format!("{line}  <- {meaning}"),
+        None => line.to_string(),
+    }
+}
+
+/// The GPU driver's fault lines from the kernel log while the game ran: from the first Wine line to a
+/// minute after the log was last written. Empty when the journal cannot be read.
+fn gpu_faults(path: &Path, runtime: f64) -> Counter {
+    let mut faults = Counter::default();
+    let Ok(end) = fs::metadata(path).and_then(|meta| meta.modified()) else {
+        return faults;
+    };
+    let end = end.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs();
+    let start = end.saturating_sub(runtime as u64 + 10);
+
+    // ponytail: _TRANSPORT=kernel rather than -k, which reads the current boot only.
+    let Ok(output) = Command::new("journalctl")
+        .args(["_TRANSPORT=kernel", "--no-pager", "--quiet", "-o", "cat", "--grep", GPU_FAULT])
+        .args(["--since", &format!("@{start}"), "--until", &format!("@{}", end + 60)])
+        .output()
+    else {
+        return faults;
+    };
+
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        faults.add(explain_xid(&truncate(line.trim(), 300)));
+    }
+
+    faults
 }
 
 fn newest_log() -> Result<PathBuf> {
@@ -131,15 +215,17 @@ pub fn run(log: Option<PathBuf>, grep: Option<String>, all_errors: bool) -> Resu
         if channel == "debugstr" || (channel == "seh" && text.contains("OutputDebugString")) {
             game_output.add(truncate(&message(text), 300));
         } else if level == "err" && (all_errors || !ROUTINE_ERRORS.is_match(text)) {
-            errors.add(format!("{channel}: {}", truncate(text.trim(), 280)));
+            errors.add(format!("{channel}: {}", name_vk_result(&truncate(text.trim(), 280))));
         } else if pattern.is_some() && !matches!(channel, "unwind" | "seh" | "loaddll") {
             other.add(format!("{level}:{channel}: {}", truncate(text.trim(), 280)));
         }
     }
 
     let megabytes = fs::metadata(&path)?.len() as f64 / 1_048_576.0;
-    let runtime = first.map(|first| format!(", {:.0} s of runtime", last - first)).unwrap_or_default();
+    let seconds = first.map(|first| last - first);
+    let runtime = seconds.map(|seconds| format!(", {seconds:.0} s of runtime")).unwrap_or_default();
     println!("{}  ({megabytes:.1} MB{runtime})", path.display());
+    let gpu = gpu_faults(&path, seconds.unwrap_or(0.0));
 
     for line in &header {
         println!("  {line}");
@@ -151,6 +237,7 @@ pub fn run(log: Option<PathBuf>, grep: Option<String>, all_errors: bool) -> Resu
         ("What the game printed", &game_output),
         ("Wine errors", &errors),
         ("Other matching lines", &other),
+        ("GPU driver in the kernel log meanwhile", &gpu),
     ] {
         if counter.is_empty() {
             continue;
@@ -172,10 +259,22 @@ pub fn run(log: Option<PathBuf>, grep: Option<String>, all_errors: bool) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::message;
+    use super::{explain_xid, message, name_vk_result};
 
     #[test]
     fn message_strips_wine_quoting() {
         assert_eq!(message(r#"OutputDebugStringA L"[2026/091500.123: hello\n""#), "[ hello");
+    }
+
+    #[test]
+    fn vk_result_gets_its_name() {
+        assert!(name_vk_result("wait_semaphores vkWaitSemaphores failed, vr -4.").contains("vr -4 (VK_ERROR_DEVICE_LOST"));
+        assert_eq!(name_vk_result("vr -12345."), "vr -12345.");
+    }
+
+    #[test]
+    fn xid_gets_its_meaning() {
+        let line = "NVRM: Xid (PCI:0000:01:00): 32, pid=1, name=game.exe, channel 0x2e";
+        assert!(explain_xid(line).ends_with("<- invalid or corrupted command stream"));
     }
 }

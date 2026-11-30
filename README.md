@@ -5,7 +5,7 @@ helper (`--help` on each), and a Dolphin context menu that runs them on a log fi
 
 | Command | For |
 | --- | --- |
-| `steamlog` | A Proton log without the Wine noise: what ran, what the game printed, Wine's real errors |
+| `steamlog` | A Proton log without the Wine noise: what ran, what the game printed, Wine's real errors, and the GPU driver's faults from the kernel log meanwhile |
 | `whereis` | Which Steam game a folder belongs to: APPID, name, install folder, compatdata - across all Steam libraries |
 | `status` | Proton version, launch options, GPU, ntsync, shader cache, free space |
 | `saves` | Folders that may hold a game's saves (prefix and Steam Cloud copy), optionally zipped |
