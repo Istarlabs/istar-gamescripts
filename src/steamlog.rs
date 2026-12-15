@@ -24,9 +24,9 @@ use crate::steam::{Result, home, truncate};
 
 static LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?P<time>\d+\.\d+):[0-9a-f]+:[0-9a-f]+:(?P<level>\w+):(?P<channel>\w+):(?P<text>.*)$").unwrap());
-/// err: lines Wine prints on every run under Proton that say nothing about the game.
+/// err: lines Wine prints on every run under Proton that say nothing about the game, as "channel: message".
 static ROUTINE_ERRORS: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new("openxr|winebth|hid:|LoadLibraryShim|steamclient_init_registry|IRpcStubBuffer")
+    RegexBuilder::new("openxr|winebth|^hid:|LoadLibraryShim|steamclient_init_registry|IRpcStubBuffer")
         .case_insensitive(true)
         .build()
         .unwrap()
@@ -157,6 +157,10 @@ fn newest_log() -> Result<PathBuf> {
         .ok_or_else(|| "no ~/steam-*.log found - start the game with PROTON_LOG=1 %command% as launch option".into())
 }
 
+fn is_routine(channel: &str, text: &str) -> bool {
+    ROUTINE_ERRORS.is_match(&format!("{channel}: {text}"))
+}
+
 /// What the game printed, without Wine's quoting and the timestamps inside it.
 fn message(text: &str) -> String {
     let text = DEBUG_PREFIX.replace(text, "");
@@ -214,7 +218,7 @@ pub fn run(log: Option<PathBuf>, grep: Option<String>, all_errors: bool) -> Resu
 
         if channel == "debugstr" || (channel == "seh" && text.contains("OutputDebugString")) {
             game_output.add(truncate(&message(text), 300));
-        } else if level == "err" && (all_errors || !ROUTINE_ERRORS.is_match(text)) {
+        } else if level == "err" && (all_errors || !is_routine(channel, text)) {
             errors.add(format!("{channel}: {}", name_vk_result(&truncate(text.trim(), 280))));
         } else if pattern.is_some() && !matches!(channel, "unwind" | "seh" | "loaddll") {
             other.add(format!("{level}:{channel}: {}", truncate(text.trim(), 280)));
@@ -259,11 +263,19 @@ pub fn run(log: Option<PathBuf>, grep: Option<String>, all_errors: bool) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{explain_xid, message, name_vk_result};
+    use super::{explain_xid, is_routine, message, name_vk_result};
 
     #[test]
     fn message_strips_wine_quoting() {
         assert_eq!(message(r#"OutputDebugStringA L"[2026/091500.123: hello\n""#), "[ hello");
+    }
+
+    #[test]
+    fn routine_errors_are_known_by_channel_or_text() {
+        assert!(is_routine("hid", "set_report_from_event TODO: Process Report (21, 0)"));
+        assert!(is_routine("winebth", "bluetooth_init failed"));
+        assert!(is_routine("ole", "IRpcStubBuffer_Release"));
+        assert!(!is_routine("vulkan", "vkWaitSemaphores failed, vr -4."));
     }
 
     #[test]
